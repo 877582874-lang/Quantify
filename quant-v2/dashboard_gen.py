@@ -12,8 +12,20 @@ Page (Cl's simplified spec, 2026-11-27 tone kept):
   1. one big status badge (collecting / abnormal) + series count
   2. five status rows: klines / trades / books / aggregator / janitor,
      each with status, latest-data time or last result, today's volume
-  3. BTC spot 1m chart, trailing 12 h: price + EMA20 + EMA60 + volume
+  3. BTC spot 1m INTERACTIVE chart (TradingView Lightweight Charts
+     v4.2.0, library hosted locally under /assets/): price line +
+     EMA20 + EMA60 + volume bars; hover / tap / drag shows a
+     crosshair + tooltip (time, OHLC, change %, EMA20, EMA60,
+     volume). Timeframe switcher 1m / 30m / 4h / 1d (30m aggregated
+     from stored 1m bars, 1d aggregated from stored 4h bars by
+     Beijing day); mouse wheel and pinch zoom the visible range,
+     drag pans. The chosen timeframe and visible range survive the
+     page's 30 s auto-refresh via sessionStorage.
   4. footer: disk free, memory available
+
+Chart timestamps are shifted +8h and rendered as UTC so the axis
+reads Beijing wall time; aggregation buckets are aligned in that
+same shifted space (so 1d bars split at Beijing midnight).
 """
 import gzip, json, os, shutil, sqlite3, subprocess, time
 
@@ -23,6 +35,7 @@ OUT = os.path.join(WEB_DIR, "index.html")
 STATE_PATH = os.path.join(BASE, "logs", "dashboard-state.json")
 MARKET_DB = os.path.join(BASE, "data", "market.db")
 DERIVED_DB = os.path.join(BASE, "data", "derived.db")
+CST_SHIFT_S = 8 * 3600
 
 
 def now_ms():
@@ -95,7 +108,7 @@ def count_quarantine_today(state, today):
     return total
 
 
-# ---------- chart ----------
+# ---------- chart data ----------
 
 def ema_series(values, n):
     k = 2 / (n + 1)
@@ -106,42 +119,138 @@ def ema_series(values, n):
     return out
 
 
-def chart_svg(rows):
-    """rows: (open_ms, high, low, close, volume) ascending."""
-    W, PH, VH, GAP, PAD = 880, 210, 54, 10, 6
-    H = PH + GAP + VH + 2 * PAD
-    closes = [r[3] for r in rows]
+def aggregate(rows, span_s):
+    """Aggregate ascending (open_ms, o, h, l, c, v) rows into span_s
+    buckets aligned in display (Beijing) time."""
+    out, cur_key, cur = [], None, None
+    for ms, o, h, l, c, v in rows:
+        dt = ms // 1000 + CST_SHIFT_S
+        key = dt - dt % span_s
+        if key != cur_key:
+            if cur is not None:
+                out.append(cur)
+            cur_key = key
+            cur = [key, o, h, l, c, v]
+        else:
+            cur[2] = max(cur[2], h)
+            cur[3] = min(cur[3], l)
+            cur[4] = c
+            cur[5] += v
+    if cur is not None:
+        out.append(cur)
+    return out
+
+
+def bars_json(agg_rows):
+    """agg_rows: (display_t_s, o, h, l, c, v) ascending -> JSON list."""
+    closes = [r[4] for r in agg_rows]
     e20, e60 = ema_series(closes, 20), ema_series(closes, 60)
-    hi = max(r[1] for r in rows)
-    lo = min(r[2] for r in rows)
-    vmax = max(r[4] for r in rows) or 1
-    n = len(rows)
-    xs = lambda i: PAD + i * (W - 2 * PAD) / max(n - 1, 1)
-    ys = lambda p: PAD + (hi - p) / (hi - lo) * PH
+    bars = []
+    for i, r in enumerate(agg_rows):
+        o, c = r[1], r[4]
+        bars.append({
+            "t": r[0],
+            "o": round(o, 2), "h": round(r[2], 2), "l": round(r[3], 2),
+            "c": round(c, 2), "v": round(r[5], 3),
+            "e20": round(e20[i], 2), "e60": round(e60[i], 2),
+            "chg": round((c / o - 1) * 100, 2) if o else 0.0,
+        })
+    return bars
 
-    def poly(vals, color, width=1.4):
-        pts = " ".join(f"{xs(i):.1f},{ys(v):.1f}" for i, v in enumerate(vals))
-        return (f'<polyline points="{pts}" fill="none" stroke="{color}" '
-                f'stroke-width="{width}"/>')
 
-    rects = []
-    bw = max((W - 2 * PAD) / n * 0.8, 0.6)
-    for i, r in enumerate(rows):
-        h = r[4] / vmax * VH
-        color = "#2f9e6e" if r[3] >= (rows[i - 1][3] if i else r[3]) else "#c0453e"
-        rects.append(f'<rect x="{xs(i) - bw / 2:.1f}" y="{PAD + PH + GAP + VH - h:.1f}" '
-                     f'width="{bw:.1f}" height="{h:.1f}" fill="{color}" opacity="0.55"/>')
-    t0 = time.strftime("%H:%M", time.localtime(rows[0][0] / 1000))
-    t1 = time.strftime("%H:%M", time.localtime(rows[-1][0] / 1000))
-    return (f'<svg viewBox="0 0 {W} {H}" width="100%" role="img">'
-            + "".join(rects)
-            + poly(vals=closes, color="#f0b90b", width=1.6)
-            + poly(e20, "#4da3ff", 1.0) + poly(e60, "#c792ea", 1.0)
-            + f'<text x="{PAD}" y="{PAD + 11}" fill="#5f7189" font-size="11">{hi:,.0f}</text>'
-            + f'<text x="{PAD}" y="{PAD + PH - 2}" fill="#5f7189" font-size="11">{lo:,.0f}</text>'
-            + f'<text x="{PAD}" y="{H - 1}" fill="#5f7189" font-size="11">{t0}</text>'
-            + f'<text x="{W - PAD - 34}" y="{H - 1}" fill="#5f7189" font-size="11">{t1}</text>'
-            + "</svg>")
+CHART_JS = """
+const DATA = /*__DATA__*/;
+let curTF = '1m';
+let byTime = new Map();
+const el = document.getElementById('chart');
+const tip = document.getElementById('tip');
+const chart = LightweightCharts.createChart(el, {
+  width: el.clientWidth, height: 300,
+  layout: { background: { color: '#10151d' }, textColor: '#9fb0c3', fontSize: 11 },
+  grid: { vertLines: { color: '#1a2230' }, horzLines: { color: '#1a2230' } },
+  crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+  rightPriceScale: { borderColor: '#1d2635' },
+  timeScale: { borderColor: '#1d2635', timeVisible: true, secondsVisible: false },
+  handleScroll: { mouseWheel: false, pressedMouseMove: true,
+                  horzTouchDrag: true, vertTouchDrag: false },
+  handleScale: { mouseWheel: true, pinch: true,
+                 axisPressedMouseMove: { time: true, price: false } },
+});
+const price = chart.addLineSeries({ color: '#f0b90b', lineWidth: 2,
+  priceLineVisible: false });
+const e20s = chart.addLineSeries({ color: '#4da3ff', lineWidth: 1,
+  priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+const e60s = chart.addLineSeries({ color: '#c792ea', lineWidth: 1,
+  priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+const vol = chart.addHistogramSeries({ priceScaleId: 'vol',
+  priceFormat: { type: 'volume' }, priceLineVisible: false, lastValueVisible: false });
+chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
+chart.priceScale('right').applyOptions({ scaleMargins: { top: 0.04, bottom: 0.2 } });
+function setTF(tf, keepRange) {
+  curTF = tf;
+  const bars = DATA[tf] || [];
+  byTime = new Map(bars.map(b => [b.t, b]));
+  price.setData(bars.map(b => ({ time: b.t, value: b.c })));
+  e20s.setData(bars.map(b => ({ time: b.t, value: b.e20 })));
+  e60s.setData(bars.map(b => ({ time: b.t, value: b.e60 })));
+  vol.setData(bars.map(b => ({ time: b.t, value: b.v,
+    color: b.c >= b.o ? 'rgba(47,158,110,0.55)' : 'rgba(192,69,62,0.55)' })));
+  document.querySelectorAll('.tfbtn').forEach(b =>
+    b.classList.toggle('active', b.dataset.tf === tf));
+  tip.style.display = 'none';
+  if (!keepRange) chart.timeScale().fitContent();
+  try { sessionStorage.setItem('dash_tf', tf); } catch (e) {}
+}
+document.querySelectorAll('.tfbtn').forEach(b =>
+  b.addEventListener('click', () => setTF(b.dataset.tf, false)));
+const fmt = (n, d) => n.toLocaleString('en-US',
+  { minimumFractionDigits: d, maximumFractionDigits: d });
+function timeStr(t) {
+  const d = new Date(t * 1000), p = n => String(n).padStart(2, '0');
+  return (d.getUTCMonth() + 1) + '-' + d.getUTCDate() + ' ' +
+         p(d.getUTCHours()) + ':' + p(d.getUTCMinutes());
+}
+chart.subscribeCrosshairMove(param => {
+  if (!param.point || !param.time || !byTime.has(param.time)) {
+    tip.style.display = 'none'; return;
+  }
+  const b = byTime.get(param.time);
+  const cls = b.chg >= 0 ? 'up' : 'down';
+  tip.innerHTML = '<b>' + timeStr(b.t) + '</b><br>' +
+    '开 ' + fmt(b.o, 2) + ' · 高 ' + fmt(b.h, 2) + '<br>' +
+    '低 ' + fmt(b.l, 2) + ' · 收 ' + fmt(b.c, 2) + '<br>' +
+    '涨跌 <span class="' + cls + '">' + (b.chg >= 0 ? '+' : '') +
+    b.chg.toFixed(2) + '%</span><br>' +
+    'EMA20 ' + fmt(b.e20, 2) + ' · EMA60 ' + fmt(b.e60, 2) + '<br>' +
+    '量 ' + fmt(b.v, 3) + ' BTC';
+  tip.style.display = 'block';
+  const W = el.clientWidth, TW = 182, TH = 122;
+  let x = param.point.x + 14, y = param.point.y - TH - 14;
+  if (x + TW > W) x = param.point.x - TW - 14;
+  if (y < 0) y = param.point.y + 20;
+  x = Math.max(2, Math.min(x, W - TW - 2));
+  y = Math.max(2, Math.min(y, 300 - TH - 2));
+  tip.style.left = x + 'px'; tip.style.top = y + 'px';
+});
+/* restore timeframe + visible range across the 30 s page refresh */
+let savedTF = '1m', savedRange = null;
+try {
+  savedTF = sessionStorage.getItem('dash_tf') || '1m';
+  const r = sessionStorage.getItem('dash_range');
+  if (r) savedRange = JSON.parse(r);
+} catch (e) {}
+if (!DATA[savedTF]) savedTF = '1m';
+setTF(savedTF, !!savedRange);
+if (savedRange) {
+  try { chart.timeScale().setVisibleLogicalRange(savedRange); } catch (e) {}
+}
+chart.timeScale().subscribeVisibleLogicalRangeChange(r => {
+  try { if (r) sessionStorage.setItem('dash_range', JSON.stringify(r)); }
+  catch (e) {}
+});
+window.addEventListener('resize', () =>
+  chart.applyOptions({ width: el.clientWidth }));
+"""
 
 
 # ---------- main ----------
@@ -162,10 +271,18 @@ def main():
         "SELECT value FROM collector_meta WHERE key='last_cycle'").fetchone()
     cycle_age = (nm - int(last_cycle[0])) / 1000 if last_cycle else 9999
     anomalies_total = mkt.execute("SELECT COUNT(*) FROM anomalies").fetchone()[0]
-    rows = mkt.execute(
-        "SELECT open_time_utc, high, low, close, volume_base FROM klines"
+    rows_1m_12h = mkt.execute(
+        "SELECT open_time_utc, open, high, low, close, volume_base FROM klines"
         " WHERE exchange='binance' AND market_type='spot' AND interval='1m'"
         " AND open_time_utc >= ? ORDER BY open_time_utc", (nm - 12 * 3600_000,)).fetchall()
+    rows_1m_all = mkt.execute(
+        "SELECT open_time_utc, open, high, low, close, volume_base FROM klines"
+        " WHERE exchange='binance' AND market_type='spot' AND interval='1m'"
+        " ORDER BY open_time_utc").fetchall()
+    rows_4h = mkt.execute(
+        "SELECT open_time_utc, open, high, low, close, volume_base FROM klines"
+        " WHERE exchange='binance' AND market_type='spot' AND interval='4h'"
+        " ORDER BY open_time_utc").fetchall()
     mkt.close()
     k_active = is_active("quant-collector")
     if not k_active or cycle_age > 180:
@@ -221,15 +338,25 @@ def main():
     if not j_active:
         problems.append("管家")
 
-    # --- chart header numbers ---
-    if rows:
-        cur = rows[-1][3]
-        chg = (cur / rows[0][3] - 1) * 100
-        hi12 = max(r[1] for r in rows)
-        lo12 = min(r[2] for r in rows)
-        svg = chart_svg(rows)
+    # --- chart data: four timeframes ---
+    tf_data = {
+        "1m": bars_json([(r[0] // 1000 + CST_SHIFT_S, r[1], r[2], r[3], r[4], r[5])
+                         for r in rows_1m_12h]),
+        "30m": bars_json(aggregate(rows_1m_all, 1800)),
+        "4h": bars_json([(r[0] // 1000 + CST_SHIFT_S, r[1], r[2], r[3], r[4], r[5])
+                         for r in rows_4h]),
+        "1d": bars_json(aggregate(rows_4h, 86400)),
+    }
+    data_js = json.dumps(tf_data)
+
+    # --- chart header numbers (from the 1m window) ---
+    if rows_1m_12h:
+        cur = rows_1m_12h[-1][4]
+        chg12 = (cur / rows_1m_12h[0][4] - 1) * 100
+        hi12 = max(r[2] for r in rows_1m_12h)
+        lo12 = min(r[3] for r in rows_1m_12h)
     else:
-        cur, chg, hi12, lo12, svg = 0, 0, 0, 0, "<p>暂无数据</p>"
+        cur, chg12, hi12, lo12 = 0, 0, 0, 0
 
     # --- host ---
     free_gib = shutil.disk_usage("/").free / 1024**3
@@ -270,7 +397,19 @@ td.r, th.r {{ text-align:right; }}
 .legend {{ font-size:12px; color:#5f7189; margin:4px 0 2px; }}
 .legend i {{ font-style:normal; margin-right:12px; }}
 .foot {{ margin-top:18px; font-size:12px; color:#5f7189; }}
-svg {{ background:#10151d; border:1px solid #1d2635; border-radius:10px; }}
+.tfrow {{ margin:10px 0 6px; }}
+.tfbtn {{ background:#161c26; color:#9fb0c3; border:1px solid #2b3a52;
+  border-radius:999px; padding:5px 16px; font-size:13px; margin-right:8px;
+  cursor:pointer; }}
+.tfbtn.active {{ background:#f0b90b; color:#111; border-color:#f0b90b;
+  font-weight:600; }}
+.chart-wrap {{ position:relative; }}
+#chart {{ height:300px; background:#10151d; border:1px solid #1d2635;
+  border-radius:10px; overflow:hidden; }}
+#tip {{ position:absolute; display:none; width:182px; box-sizing:border-box;
+  padding:8px 10px; background:rgba(18,24,34,0.96); border:1px solid #2b3a52;
+  border-radius:8px; font-size:12px; line-height:1.55; color:#e8ecf1;
+  pointer-events:none; z-index:10; font-variant-numeric:tabular-nums; }}
 </style></head><body><div class="wrap">
 <div class="badge" style="color:{badge_color}">{badge}
 <small> · K线 {series} 个序列 · 最新 {fmt_t(k_max + 60_000) if k_max else "—"}</small></div>
@@ -290,14 +429,20 @@ svg {{ background:#10151d; border:1px solid #1d2635; border-radius:10px; }}
 <tr><td>磁盘管家</td><td>{dot(j_active)}{"定时器在岗" if j_active else "异常"}</td>
 <td class="r" colspan="2" style="font-size:12px">{janitor_last}</td></tr>
 </table>
-<div class="price">{cur:,.2f} <small>USD · BTC 现货 1m（Binance 源，双源校验入库）</small></div>
-<div class="legend">12 小时 <span class="{'up' if chg >= 0 else 'down'}">{chg:+.2f}%</span>
+<div class="price">{cur:,.2f} <small>USD · BTC 现货（Binance 源，双源校验入库）</small></div>
+<div class="legend">近 12 小时 <span class="{'up' if chg12 >= 0 else 'down'}">{chg12:+.2f}%</span>
  · 高 {hi12:,.2f} · 低 {lo12:,.2f}</div>
-<div class="legend"><i style="color:#f0b90b">— 价格</i><i style="color:#4da3ff">— EMA20</i><i style="color:#c792ea">— EMA60</i>下方为成交量柱</div>
-{svg}
+<div class="legend"><i style="color:#f0b90b">— 价格</i><i style="color:#4da3ff">— EMA20</i><i style="color:#c792ea">— EMA60</i>下方为成交量柱 · 悬停 / 点按 / 拖动看详情 · 滚轮 / 双指缩放 · 拖动平移</div>
+<div class="tfrow"><button class="tfbtn active" data-tf="1m">1分</button><button class="tfbtn" data-tf="30m">30分</button><button class="tfbtn" data-tf="4h">4小时</button><button class="tfbtn" data-tf="1d">1天</button></div>
+<div class="chart-wrap"><div id="chart"></div><div id="tip"></div></div>
 <div class="foot">磁盘剩余 {free_gib:.1f} GiB · 内存可用 {mem_avail:.1f} GiB ·
-页面生成于 {time.strftime("%Y-%m-%d %H:%M:%S")}（每分钟更新，本页 30 秒自动刷新）</div>
-</div></body></html>"""
+页面生成于 {time.strftime("%Y-%m-%d %H:%M:%S")}（每分钟更新，本页 30 秒自动刷新；图表时段与缩放范围在刷新后保留）</div>
+</div>
+<script src="/assets/lightweight-charts.js"></script>
+<script>/*__CHART_JS__*/</script>
+</body></html>"""
+
+    html = html.replace("/*__CHART_JS__*/", CHART_JS.replace("/*__DATA__*/", data_js))
 
     os.makedirs(WEB_DIR, exist_ok=True)
     tmp = OUT + ".tmp"
@@ -309,8 +454,9 @@ svg {{ background:#10151d; border:1px solid #1d2635; border-radius:10px; }}
     with open(STATE_PATH + ".tmp", "w") as f:
         json.dump(state, f)
     os.replace(STATE_PATH + ".tmp", STATE_PATH)
+    counts = {k: len(v) for k, v in tf_data.items()}
     print(f"[{time.strftime('%H:%M:%S')}] dashboard written: badge={'OK' if ok else problems} "
-          f"trades_today={trades_today} snaps_today={snaps_today}")
+          f"trades_today={trades_today} snaps_today={snaps_today} tf_bars={counts}")
 
 
 if __name__ == "__main__":
