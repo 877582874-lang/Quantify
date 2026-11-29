@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2026-11-29 — QUANT-V2-DASHBOARD-20261129-004 数据面板重建（Muse）
+TWAP 页面删除后，按 Cl 确认重建只读面板：新增 dashboard_gen.py
+（每分钟只读查库/归档/服务状态，渲染静态页；归档行数按
+(路径,大小) 缓存）+ quant-dashboard.service/.timer。
+magacquant 站点恢复 basic_auth（用户 cl，密码重新生成、仅聊天
+交付）。页面：大状态徽标、五线状态表（含今日量）、BTC 现货
+1m 近 12h 图（价格/EMA20/EMA60/量柱，SVG）、页脚磁盘/内存。
+公网实测 401/200 通过，页面数字与库/归档独立计数对账一致。
+四条数据线代码与服务零改动。报告:
+quant-v2/reports/2026-11-29/quant-v2-dashboard-20261129-004-report.txt
+
 ## 2026-11-28 — TWAP 服务与网页端下线（Muse）
 按 Cl 指令删除：quant-twap 服务、twap_service.py、magacquant
 站点与页面全部移除（实测与 Chainlink 页面的同刻差约 +51 美元，

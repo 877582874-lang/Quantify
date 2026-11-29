@@ -1,0 +1,10 @@
+[Unit]
+Description=Regenerate the quant dashboard page every minute
+
+[Timer]
+OnCalendar=minutely
+Persistent=true
+Unit=quant-dashboard.service
+
+[Install]
+WantedBy=timers.target
