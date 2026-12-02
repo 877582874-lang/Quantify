@@ -12,7 +12,8 @@ Rules (Cl's spec; multi-lot allowed per his 2026-12-02 order):
   closes -> open a SHORT lot; all close < open with strictly
   falling closes -> open a LONG lot. (Fade the streak.) Each
   streak is acted on at most once and only while fresh (<= 4 min).
-- MULTIPLE lots may be open at once (cap MAX_LOTS). New streaks
+- MULTIPLE lots may be open at once (NO cap, per Cl's order).
+  New streaks
   are evaluated even while other lots are open - no adding to an
   existing lot, each streak opens its own lot. The account runs
   in hedge mode (long_short_mode) so long and short lots can
@@ -46,7 +47,6 @@ MARGIN_BUDGET = 100.0
 LEVERAGE = 100
 TP_ROE = 0.20
 SL_ROE = -0.50
-MAX_LOTS = 10
 LOOP_S = 5
 SIGNAL_EVERY_LOOPS = 3          # evaluate entries every ~15 s
 STREAK_FRESH_MS = 4 * 60_000
@@ -344,7 +344,7 @@ def main():
                 raise RuntimeError(
                     f"position mismatch: exchange {sides} vs lots {lot_sums}")
             # --- entries: evaluated even while other lots are open ---
-            if loop % SIGNAL_EVERY_LOOPS == 0 and len(st["lots"]) < MAX_LOTS:
+            if loop % SIGNAL_EVERY_LOOPS == 0:
                 direction, bar_ms = latest_streak()
                 if direction and bar_ms:
                     fresh = now - (bar_ms + 60_000) <= STREAK_FRESH_MS

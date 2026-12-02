@@ -299,7 +299,7 @@ function renderStrat(st){
   const upd=new Date(st.updated_ms||Date.now()),pp=n=>String(n).padStart(2,'0');
   el.innerHTML='<div class="price" style="font-size:22px">模拟盘测试策略 '+
     '<small style="color:'+sc+'">● '+status+'</small> '+
-    '<small> · 三连 1m 单边反向 · 100x · 每笔 100U · 可多仓 · 止盈 +20% · 止损 −50% · 数据 '+
+    '<small> · 三连 1m 单边反向 · 100x · 每笔 100U · 可多仓（无上限）· 止盈 +20% · 止损 −50% · 数据 '+
     pp(upd.getHours())+':'+pp(upd.getMinutes())+':'+pp(upd.getSeconds())+'</small></div>'+
     '<div class="legend" style="font-size:13px; color:#e8ecf1">'+cur+'</div>'+
     '<div class="legend">已实现累计 <span class="'+rcls+'">'+
@@ -446,7 +446,7 @@ def main():
         strat_html = f"""
 <div class="price" style="font-size:22px">模拟盘测试策略
 <small style="color:{status_color}">● {status}</small>
-<small> · 三连 1m 单边反向 · 100x · 每笔 100U · 可多仓（上限 10）· 止盈 +20% · 止损 −50%</small></div>
+<small> · 三连 1m 单边反向 · 100x · 每笔 100U · 可多仓（无上限）· 止盈 +20% · 止损 −50%</small></div>
 <div class="legend" style="font-size:13px; color:#e8ecf1">{cur_line}</div>
 <div class="legend">已实现累计 <span class="{r_cls}">{realized:+.2f} USDT</span>
  · 已平 {len(hist)} 笔 · 胜 {wins} 笔</div>
