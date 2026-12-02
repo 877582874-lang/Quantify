@@ -253,6 +253,53 @@ window.addEventListener('resize', () =>
 """
 
 
+STRAT_JS = """
+function escS(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function p2S(n){return n.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});}
+function tmS(ms){const d=new Date(ms),p=n=>String(n).padStart(2,'0');
+  return p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes());}
+function renderStrat(st){
+  const el=document.getElementById('strat'); if(!el) return;
+  const hist=st.history||[];
+  const realized=hist.reduce((a,t)=>a+(t.pnl||0),0);
+  const wins=hist.filter(t=>(t.pnl||0)>0).length;
+  const fresh=Date.now()-(st.updated_ms||0)<60000;
+  const status=(st.running&&fresh)?'运行中':'未运行';
+  const sc=(status==='运行中')?'#3fb96f':'#ff6b6b';
+  let cur;
+  if(st.position){const p=st.position;const d=p.side==='long'?'做多':'做空';
+    const cls=p.upl>=0?'up':'down';
+    cur='当前持仓：<b>'+d+'</b> '+p.contracts+' 张 · 开仓 '+p2S(p.entry_px)+
+      ' · 现价 '+p2S(p.mark_px)+' · 浮盈亏 <span class="'+cls+'"><b>'+
+      (p.upl>=0?'+':'')+p.upl.toFixed(2)+' USDT</b>（ROE '+
+      (p.roe_pct>=0?'+':'')+p.roe_pct.toFixed(1)+'%）</span>';
+  } else cur='当前空仓 · 等待三连单边信号';
+  let rows='';
+  hist.slice(0,6).forEach(t=>{const d=t.side==='long'?'做多':'做空';
+    const cls=t.pnl>=0?'up':'down';
+    rows+='<tr><td>'+tmS(t.exit_ms)+'</td><td>'+d+'</td><td class="r">'+
+      p2S(t.entry_px)+' → '+p2S(t.exit_px)+'</td><td class="r"><span class="'+
+      cls+'">'+(t.pnl>=0?'+':'')+t.pnl.toFixed(2)+'</span></td><td class="r">'+
+      escS(t.reason||'')+'</td></tr>';});
+  if(rows) rows='<table><tr><th>平仓时间</th><th>方向</th><th class="r">开仓 → 平仓</th><th class="r">盈亏 USDT</th><th class="r">原因</th></tr>'+rows+'</table>';
+  const err=st.last_error?'<div class="legend" style="color:#ff6b6b">最近错误：'+escS(st.last_error)+'</div>':'';
+  const rcls=realized>=0?'up':'down';
+  const upd=new Date(st.updated_ms||Date.now()),pp=n=>String(n).padStart(2,'0');
+  el.innerHTML='<div class="price" style="font-size:22px">模拟盘测试策略 '+
+    '<small style="color:'+sc+'">● '+status+'</small> '+
+    '<small> · 三连 1m 单边反向 · 100x · 每笔 100U · 止盈 +20% · 止损 −50% · 数据 '+
+    pp(upd.getHours())+':'+pp(upd.getMinutes())+':'+pp(upd.getSeconds())+'</small></div>'+
+    '<div class="legend" style="font-size:13px; color:#e8ecf1">'+cur+'</div>'+
+    '<div class="legend">已实现累计 <span class="'+rcls+'">'+
+    (realized>=0?'+':'')+realized.toFixed(2)+' USDT</span> · 已平 '+hist.length+
+    ' 笔 · 胜 '+wins+' 笔</div>'+rows+err;
+}
+function pollStrat(){fetch('/strategy.json?t='+Date.now())
+  .then(r=>r.json()).then(renderStrat).catch(()=>{});}
+setInterval(pollStrat,5000); setTimeout(pollStrat,1500);
+"""
+
+
 # ---------- main ----------
 
 def main():
@@ -427,7 +474,7 @@ def main():
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="30">
+<meta http-equiv="refresh" content="60">
 <title>量化数据面板</title>
 <style>
 :root {{ color-scheme: dark; }}
@@ -480,7 +527,7 @@ td.r, th.r {{ text-align:right; }}
 <tr><td>磁盘管家</td><td>{dot(j_active)}{"定时器在岗" if j_active else "异常"}</td>
 <td class="r" colspan="2" style="font-size:12px">{janitor_last}</td></tr>
 </table>
-{strat_html}
+<div id="strat">{strat_html}</div>
 <div class="price">{cur:,.2f} <small>USD · BTC 现货（Binance 源，双源校验入库）</small></div>
 <div class="legend">近 12 小时 <span class="{'up' if chg12 >= 0 else 'down'}">{chg12:+.2f}%</span>
  · 高 {hi12:,.2f} · 低 {lo12:,.2f}</div>
@@ -488,13 +535,15 @@ td.r, th.r {{ text-align:right; }}
 <div class="tfrow"><button class="tfbtn active" data-tf="1m">1分</button><button class="tfbtn" data-tf="30m">30分</button><button class="tfbtn" data-tf="4h">4小时</button><button class="tfbtn" data-tf="1d">1天</button></div>
 <div class="chart-wrap"><div id="chart"></div><div id="tip"></div></div>
 <div class="foot">磁盘剩余 {free_gib:.1f} GiB · 内存可用 {mem_avail:.1f} GiB ·
-页面生成于 {time.strftime("%Y-%m-%d %H:%M:%S")}（每分钟更新，本页 30 秒自动刷新；图表时段与缩放范围在刷新后保留）</div>
+页面生成于 {time.strftime("%Y-%m-%d %H:%M:%S")}（每分钟更新；策略区每 5 秒实时刷新，整页 60 秒刷新；图表时段与缩放范围在刷新后保留）</div>
 </div>
 <script src="/assets/lightweight-charts.js"></script>
 <script>/*__CHART_JS__*/</script>
+<script>/*__STRAT_JS__*/</script>
 </body></html>"""
 
     html = html.replace("/*__CHART_JS__*/", CHART_JS.replace("/*__DATA__*/", data_js))
+    html = html.replace("/*__STRAT_JS__*/", STRAT_JS)
 
     os.makedirs(WEB_DIR, exist_ok=True)
     tmp = OUT + ".tmp"

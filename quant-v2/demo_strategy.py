@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 BASE_DIR = "/opt/quant-system"
 ENV_PATH = "/root/.okx-demo.env"
 STATE_PATH = os.path.join(BASE_DIR, "logs", "strategy-state.json")
+WEB_STATE_PATH = "/var/www/magacquant/strategy.json"  # live copy for the dashboard
 LOG_PATH = os.path.join(BASE_DIR, "logs", "strategy.log")
 MARKET_DB = os.path.join(BASE_DIR, "data", "market.db")
 API = "https://www.okx.com"
@@ -196,6 +197,13 @@ def save_state(st):
     with open(tmp, "w") as f:
         json.dump(st, f, ensure_ascii=False)
     os.replace(tmp, STATE_PATH)
+    try:  # the dashboard polls this copy every 5 s; never let it kill us
+        wtmp = WEB_STATE_PATH + ".tmp"
+        with open(wtmp, "w") as f:
+            json.dump(st, f, ensure_ascii=False)
+        os.replace(wtmp, WEB_STATE_PATH)
+    except OSError:
+        pass
 
 
 def main():
@@ -207,12 +215,19 @@ def main():
     pos = get_position()
     log(f"START demo strategy: balance={bal} USDT, existing position="
         f"{'NONE' if pos is None else pos.get('pos')}, ctVal={inst['ctVal']}")
-    if pos is not None:
-        log("FATAL: a position already exists on the demo account; "
-            "refusing to touch it. Aborting.")
-        sys.exit(1)
-
     st = load_state()
+    if pos is not None:
+        ot = st.get("open_trade")
+        owned = (ot and (float(pos["pos"]) > 0) == (ot.get("side") == "long")
+                 and abs(abs(float(pos["pos"])) - float(ot.get("contracts", -1))) < 1e-9)
+        if owned:
+            log(f"START: re-adopting the strategy's own open position "
+                f"({ot['side']} {ot['contracts']} contracts) after restart")
+        else:
+            log("FATAL: a position exists that this strategy did not open; "
+                "refusing to touch it. Aborting.")
+            sys.exit(1)
+
     st["running"] = True
     save_state(st)
     loop = 0
