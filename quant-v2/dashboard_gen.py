@@ -267,12 +267,16 @@ function renderStrat(st){
   const status=(st.running&&fresh)?'运行中':'未运行';
   const sc=(status==='运行中')?'#3fb96f':'#ff6b6b';
   let cur;
-  if(st.position){const p=st.position;const d=p.side==='long'?'做多':'做空';
-    const cls=p.upl>=0?'up':'down';
-    cur='当前持仓：<b>'+d+'</b> '+p.contracts+' 张 · 开仓 '+p2S(p.entry_px)+
-      ' · 现价 '+p2S(p.mark_px)+' · 浮盈亏 <span class="'+cls+'"><b>'+
-      (p.upl>=0?'+':'')+p.upl.toFixed(2)+' USDT</b>（ROE '+
-      (p.roe_pct>=0?'+':'')+p.roe_pct.toFixed(1)+'%）</span>';
+  const lots=st.lots_view||[];
+  if(lots.length){
+    const tot=st.total_upl||0; const tcls=tot>=0?'up':'down';
+    const lines=lots.map(L=>{const d=L.side==='long'?'做多':'做空';
+      const cls=L.upl>=0?'up':'down';
+      return d+' '+L.contracts+' 张 · 开 '+p2S(L.entry_px)+' · 现 '+p2S(L.mark_px)+
+        ' · <span class="'+cls+'">'+(L.upl>=0?'+':'')+L.upl.toFixed(2)+'（'+
+        (L.roe_pct>=0?'+':'')+L.roe_pct.toFixed(1)+'%）</span>';}).join('<br>');
+    cur='当前持仓 '+lots.length+' 笔 · 合计浮盈亏 <span class="'+tcls+'"><b>'+
+      (tot>=0?'+':'')+tot.toFixed(2)+' USDT</b></span><br>'+lines;
   } else cur='当前空仓 · 等待三连单边信号';
   let rows='';
   hist.slice(0,6).forEach(t=>{const d=t.side==='long'?'做多':'做空';
@@ -287,7 +291,7 @@ function renderStrat(st){
   const upd=new Date(st.updated_ms||Date.now()),pp=n=>String(n).padStart(2,'0');
   el.innerHTML='<div class="price" style="font-size:22px">模拟盘测试策略 '+
     '<small style="color:'+sc+'">● '+status+'</small> '+
-    '<small> · 三连 1m 单边反向 · 100x · 每笔 100U · 止盈 +20% · 止损 −50% · 数据 '+
+    '<small> · 三连 1m 单边反向 · 100x · 每笔 100U · 可多仓 · 止盈 +20% · 止损 −50% · 数据 '+
     pp(upd.getHours())+':'+pp(upd.getMinutes())+':'+pp(upd.getSeconds())+'</small></div>'+
     '<div class="legend" style="font-size:13px; color:#e8ecf1">'+cur+'</div>'+
     '<div class="legend">已实现累计 <span class="'+rcls+'">'+
@@ -393,17 +397,23 @@ def main():
         hist = strat.get("history", [])
         realized = sum(t.get("pnl", 0) for t in hist)
         wins = sum(1 for t in hist if t.get("pnl", 0) > 0)
-        pos = strat.get("position")
         status = "运行中" if (strat.get("running") and s_fresh) else "未运行"
         status_color = "#3fb96f" if status == "运行中" else "#ff6b6b"
-        if pos:
-            d = "做多" if pos["side"] == "long" else "做空"
-            upl = pos["upl"]
-            upl_cls = "up" if upl >= 0 else "down"
-            cur_line = (f'当前持仓：<b>{d}</b> {pos["contracts"]} 张 · 开仓 '
-                        f'{pos["entry_px"]:,.1f} · 现价 {pos["mark_px"]:,.1f} · '
-                        f'浮盈亏 <span class="{upl_cls}"><b>{upl:+.2f} USDT</b> '
-                        f'（ROE {pos["roe_pct"]:+.1f}%）</span>')
+        lots = strat.get("lots_view") or []
+        if lots:
+            tot = strat.get("total_upl", 0)
+            t_cls = "up" if tot >= 0 else "down"
+            lot_lines = []
+            for L in lots:
+                d = "做多" if L["side"] == "long" else "做空"
+                cls = "up" if L["upl"] >= 0 else "down"
+                lot_lines.append(
+                    f'{d} {L["contracts"]:g} 张 · 开 {L["entry_px"]:,.1f} · '
+                    f'现 {L["mark_px"]:,.1f} · <span class="{cls}">'
+                    f'{L["upl"]:+.2f}（{L["roe_pct"]:+.1f}%）</span>')
+            cur_line = (f'当前持仓 {len(lots)} 笔 · 合计浮盈亏 '
+                        f'<span class="{t_cls}"><b>{tot:+.2f} USDT</b></span><br>'
+                        + "<br>".join(lot_lines))
         else:
             cur_line = "当前空仓 · 等待三连单边信号"
         rows_html = ""
@@ -428,7 +438,7 @@ def main():
         strat_html = f"""
 <div class="price" style="font-size:22px">模拟盘测试策略
 <small style="color:{status_color}">● {status}</small>
-<small> · 三连 1m 单边反向 · 100x · 每笔 100U · 止盈 +20% · 止损 −50%</small></div>
+<small> · 三连 1m 单边反向 · 100x · 每笔 100U · 可多仓（上限 10）· 止盈 +20% · 止损 −50%</small></div>
 <div class="legend" style="font-size:13px; color:#e8ecf1">{cur_line}</div>
 <div class="legend">已实现累计 <span class="{r_cls}">{realized:+.2f} USDT</span>
  · 已平 {len(hist)} 笔 · 胜 {wins} 笔</div>

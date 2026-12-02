@@ -1,29 +1,34 @@
 #!/usr/bin/env python3
-"""OKX DEMO contrarian-streak test strategy (Cl's spec, 2026-12-02).
+"""OKX DEMO contrarian-streak test strategy v2 - MULTI-LOT.
 
 DEMO ONLY. Every API request carries the header
 "x-simulated-trading: 1" and uses the dedicated demo key stored in
 /root/.okx-demo.env (Cl's scoped exception of 2026-11-25). No live
 key exists on this host; live trading is impossible from here.
 
-Rules, implemented literally from Cl's order:
-- Signal (from the quant system's own market.db, OKX swap 1m FINAL
-  bars): three consecutive bars forming a one-sided move -
-  all close > open with strictly rising closes  -> open SHORT;
-  all close < open with strictly falling closes -> open LONG.
-  (Fade the streak.) A streak is acted on at most once, and only
-  while its third bar is fresh (<= 4 min old).
-- One position at a time.
-- Sizing: margin budget fixed at 100 USDT, leverage 100x, cross
-  margin. Contracts = floor(100 * 100 / (price * ctVal)), so the
-  margin used never exceeds 100 USDT.
-- Exit: ROE = upl / margin >= +20% -> take profit, market close;
-        ROE <= -50% -> stop loss, market close.
-- Position truth always comes from the exchange API; the local
-  record of each finished trade is reconciled against OKX's
-  positions-history (realizedPnl is authoritative).
-- State for the web dashboard -> logs/strategy-state.json
-  (rewritten every loop); human log -> logs/strategy.log.
+Rules (Cl's spec; multi-lot allowed per his 2026-12-02 order):
+- Signal (quant system's own market.db, OKX swap 1m FINAL bars):
+  three consecutive bars, all close > open with strictly rising
+  closes -> open a SHORT lot; all close < open with strictly
+  falling closes -> open a LONG lot. (Fade the streak.) Each
+  streak is acted on at most once and only while fresh (<= 4 min).
+- MULTIPLE lots may be open at once (cap MAX_LOTS). New streaks
+  are evaluated even while other lots are open - no adding to an
+  existing lot, each streak opens its own lot. The account runs
+  in hedge mode (long_short_mode) so long and short lots can
+  coexist; lots are tracked individually in the state file.
+- Sizing per lot: margin budget 100 USDT, leverage 100x, cross
+  margin. Contracts = floor(100 * 100 / (price * ctVal)).
+- Exit per lot: price-based ROE = direction * (mark/entry - 1)
+  * leverage; >= +20% take profit, <= -50% stop loss, closed with
+  a reduce-only market order for exactly that lot's contracts.
+  Realized PnL per lot = price PnL - entry/exit fill fees
+  (from OKX fills, authoritative).
+- Position truth is reconciled against the exchange every loop:
+  per-side contract totals must equal the sum of open lots, or
+  the strategy stops and reports (foreign interference guard).
+- State -> logs/strategy-state.json and a live copy at
+  /var/www/magacquant/strategy.json for the dashboard (5 s).
 """
 import base64, hashlib, hmac, json, os, sqlite3, sys, time
 import urllib.request, urllib.error
@@ -32,7 +37,7 @@ from datetime import datetime, timezone
 BASE_DIR = "/opt/quant-system"
 ENV_PATH = "/root/.okx-demo.env"
 STATE_PATH = os.path.join(BASE_DIR, "logs", "strategy-state.json")
-WEB_STATE_PATH = "/var/www/magacquant/strategy.json"  # live copy for the dashboard
+WEB_STATE_PATH = "/var/www/magacquant/strategy.json"
 LOG_PATH = os.path.join(BASE_DIR, "logs", "strategy.log")
 MARKET_DB = os.path.join(BASE_DIR, "data", "market.db")
 API = "https://www.okx.com"
@@ -41,13 +46,12 @@ MARGIN_BUDGET = 100.0
 LEVERAGE = 100
 TP_ROE = 0.20
 SL_ROE = -0.50
+MAX_LOTS = 10
 LOOP_S = 5
 SIGNAL_EVERY_LOOPS = 3          # evaluate entries every ~15 s
 STREAK_FRESH_MS = 4 * 60_000
 
-# proxy env must stay OUT of this process (OKX rejects demo calls via
-# the proxy egress with 50110); systemd starts us clean, scrub anyway
-for _k in list(os.environ):
+for _k in list(os.environ):     # proxy egress breaks OKX demo (50110)
     if "proxy" in _k.lower():
         del os.environ[_k]
 
@@ -93,7 +97,7 @@ def api(method, path, body=None):
                  "OK-ACCESS-PASSPHRASE": API_PASSPHRASE,
                  "x-simulated-trading": "1",
                  "Content-Type": "application/json",
-                 "User-Agent": "quant-strategy-demo/1.0"})
+                 "User-Agent": "quant-strategy-demo/2.0"})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             return json.loads(r.read())
@@ -110,12 +114,20 @@ def api_data(method, path, body=None):
 
 # ---------- exchange state ----------
 
-def get_position():
+def get_sides():
+    """{'long': contracts, 'short': contracts} from the exchange."""
     data = api_data("GET", f"/api/v5/account/positions?instType=SWAP&instId={INST}")
+    sides = {"long": 0.0, "short": 0.0}
     for p in data:
-        if float(p.get("pos") or 0) != 0:
-            return p
-    return None
+        pos = float(p.get("pos") or 0)
+        if pos:
+            sides[p.get("posSide", "long")] = abs(pos)
+    return sides
+
+
+def get_mark():
+    data = api_data("GET", f"/api/v5/market/ticker?instId={INST}")
+    return float(data[0]["last"])
 
 
 def get_balance_usdt():
@@ -127,43 +139,69 @@ def get_balance_usdt():
     return None
 
 
-def get_instrument():
-    data = api_data("GET", f"/api/v5/public/instruments?instType=SWAP&instId={INST}")
-    d = data[0]
-    return {"ctVal": float(d["ctVal"]), "lotSz": float(d["lotSz"]),
-            "minSz": float(d["minSz"])}
+def get_pos_mode():
+    data = api_data("GET", "/api/v5/account/config")
+    return data[0].get("posMode")
 
 
-def set_leverage():
-    api_data("POST", "/api/v5/account/set-leverage",
-             {"instId": INST, "lever": str(LEVERAGE), "mgnMode": "cross"})
+def set_pos_mode_hedge():
+    api_data("POST", "/api/v5/account/set-position-mode",
+             {"posMode": "long_short_mode"})
 
 
-def place_market(side, contracts):
-    return api_data("POST", "/api/v5/trade/order",
-                    {"instId": INST, "tdMode": "cross", "side": side,
-                     "ordType": "market", "sz": str(contracts)})
+def set_leverage_both():
+    for ps in ("long", "short"):
+        api_data("POST", "/api/v5/account/set-leverage",
+                 {"instId": INST, "lever": str(LEVERAGE),
+                  "mgnMode": "cross", "posSide": ps})
 
 
-def close_position():
-    return api_data("POST", "/api/v5/trade/close-position",
-                    {"instId": INST, "mgnMode": "cross"})
+def order_fills(ord_id):
+    """(avg_px, total_fee_signed, total_sz) for an order, or None."""
+    data = api_data("GET", f"/api/v5/trade/fills?instId={INST}&ordId={ord_id}")
+    if not data:
+        return None
+    sz = sum(float(f["fillSz"]) for f in data)
+    if sz <= 0:
+        return None
+    px = sum(float(f["fillPx"]) * float(f["fillSz"]) for f in data) / sz
+    fee = sum(float(f.get("fee") or 0) for f in data)
+    return px, fee, sz
 
 
-def latest_history_record(after_ms):
-    data = api_data("GET", "/api/v5/account/positions-history"
-                           f"?instType=SWAP&instId={INST}&limit=5")
-    for rec in data:
-        if int(rec.get("uTime") or 0) >= after_ms:
-            return rec
-    return None
+def place_open(side, contracts):
+    """side: 'long'|'short'. Returns (avg_px, fee) from fills."""
+    body = {"instId": INST, "tdMode": "cross",
+            "side": "buy" if side == "long" else "sell",
+            "posSide": side, "ordType": "market", "sz": str(contracts)}
+    data = api_data("POST", "/api/v5/trade/order", body)
+    ord_id = data[0]["ordId"]
+    for _ in range(5):
+        time.sleep(2)
+        got = order_fills(ord_id)
+        if got:
+            return got[0], got[1]
+    raise RuntimeError(f"no fills visible for entry order {ord_id}")
+
+
+def place_close_lot(lot):
+    body = {"instId": INST, "tdMode": "cross",
+            "side": "sell" if lot["side"] == "long" else "buy",
+            "posSide": lot["side"], "ordType": "market",
+            "sz": str(lot["contracts"]), "reduceOnly": True}
+    data = api_data("POST", "/api/v5/trade/order", body)
+    ord_id = data[0]["ordId"]
+    for _ in range(5):
+        time.sleep(2)
+        got = order_fills(ord_id)
+        if got:
+            return got[0], got[1]
+    raise RuntimeError(f"no fills visible for close order {ord_id}")
 
 
 # ---------- signal ----------
 
 def latest_streak():
-    """Return (direction, third_bar_open_ms) or (None, None).
-    direction 'up' = three rising bull bars (fade -> short)."""
     con = sqlite3.connect(f"file:{MARKET_DB}?mode=ro", uri=True)
     rows = con.execute(
         "SELECT open_time_utc, open, close FROM klines"
@@ -172,9 +210,9 @@ def latest_streak():
     con.close()
     if len(rows) < 3:
         return None, None
-    (t3, o3, c3), (t2, o2, c2), (t1, o1, c1) = rows  # newest first
+    (t3, o3, c3), (t2, o2, c2), (t1, o1, c1) = rows
     if not (t3 - t2 == 60_000 and t2 - t1 == 60_000):
-        return None, None  # not consecutive
+        return None, None
     if c1 > o1 and c2 > o2 and c3 > o3 and c1 < c2 < c3:
         return "up", t3
     if c1 < o1 and c2 < o2 and c3 < o3 and c1 > c2 > c3:
@@ -182,143 +220,174 @@ def latest_streak():
     return None, None
 
 
+def latest_close():
+    con = sqlite3.connect(f"file:{MARKET_DB}?mode=ro", uri=True)
+    row = con.execute(
+        "SELECT close FROM klines WHERE exchange='okx'"
+        " AND market_type='swap' AND interval='1m'"
+        " ORDER BY open_time_utc DESC LIMIT 1").fetchone()
+    con.close()
+    return row[0] if row else None
+
+
 # ---------- state ----------
 
 def load_state():
     try:
-        return json.load(open(STATE_PATH))
+        st = json.load(open(STATE_PATH))
     except Exception:
-        return {"started_ms": int(time.time() * 1000), "open_trade": None,
-                "last_signal_bar_ms": 0, "history": [], "last_error": None}
+        st = {}
+    st.setdefault("started_ms", int(time.time() * 1000))
+    st.setdefault("lots", [])
+    st.setdefault("history", [])
+    st.setdefault("last_signal_bar_ms", 0)
+    st.setdefault("last_error", None)
+    # v1 compat: a v1 open_trade becomes a single lot
+    ot = st.pop("open_trade", None)
+    if ot and not st["lots"]:
+        st["lots"] = [{"side": ot["side"], "contracts": ot["contracts"],
+                       "entry_px": ot["entry_px"], "entry_fee": 0.0,
+                       "entry_ms": ot["entry_ms"], "signal_bar_ms": 0}]
+    return st
 
 
 def save_state(st):
-    tmp = STATE_PATH + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(st, f, ensure_ascii=False)
-    os.replace(tmp, STATE_PATH)
-    try:  # the dashboard polls this copy every 5 s; never let it kill us
-        wtmp = WEB_STATE_PATH + ".tmp"
-        with open(wtmp, "w") as f:
-            json.dump(st, f, ensure_ascii=False)
-        os.replace(wtmp, WEB_STATE_PATH)
-    except OSError:
-        pass
+    for path in (STATE_PATH, WEB_STATE_PATH):
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(st, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError:
+            if path == STATE_PATH:
+                raise
+
+
+def lot_roe(lot, mark):
+    if not lot["entry_px"]:
+        return 0.0
+    d = 1 if lot["side"] == "long" else -1
+    return d * (mark / lot["entry_px"] - 1) * LEVERAGE
+
+
+def lot_upl(lot, mark, ct_val):
+    d = 1 if lot["side"] == "long" else -1
+    return d * (mark - lot["entry_px"]) * lot["contracts"] * ct_val
 
 
 def main():
     if not (API_KEY and API_SECRET and API_PASSPHRASE):
         log("FATAL: demo credentials missing in /root/.okx-demo.env")
         sys.exit(1)
-    inst = get_instrument()
+    inst = api_data("GET", f"/api/v5/public/instruments?instType=SWAP&instId={INST}")[0]
+    ct_val = float(inst["ctVal"])
     bal = get_balance_usdt()
-    pos = get_position()
-    log(f"START demo strategy: balance={bal} USDT, existing position="
-        f"{'NONE' if pos is None else pos.get('pos')}, ctVal={inst['ctVal']}")
+    sides = get_sides()
     st = load_state()
-    if pos is not None:
-        ot = st.get("open_trade")
-        owned = (ot and (float(pos["pos"]) > 0) == (ot.get("side") == "long")
-                 and abs(abs(float(pos["pos"])) - float(ot.get("contracts", -1))) < 1e-9)
-        if owned:
-            log(f"START: re-adopting the strategy's own open position "
-                f"({ot['side']} {ot['contracts']} contracts) after restart")
+    lot_sums = {"long": 0.0, "short": 0.0}
+    for lot in st["lots"]:
+        lot_sums[lot["side"]] += lot["contracts"]
+    log(f"START v2 multi-lot: balance={bal}, exchange sides={sides}, "
+        f"persisted lots={lot_sums}")
+    if sides != lot_sums:
+        if not st["lots"] and sides == {"long": 0.0, "short": 0.0}:
+            pass  # flat, fine
         else:
-            log("FATAL: a position exists that this strategy did not open; "
-                "refusing to touch it. Aborting.")
+            log("FATAL: exchange positions do not match persisted lots; "
+                "refusing to start (foreign or untracked position).")
             sys.exit(1)
-
+    if get_pos_mode() != "long_short_mode":
+        if sides == {"long": 0.0, "short": 0.0}:
+            set_pos_mode_hedge()
+            log("position mode set to long_short_mode (hedge)")
+        else:
+            log("FATAL: not in hedge mode and positions exist; aborting.")
+            sys.exit(1)
+    set_leverage_both()
     st["running"] = True
     save_state(st)
     loop = 0
     while True:
         loop += 1
         try:
-            pos = get_position()
             now = int(time.time() * 1000)
-            if pos is not None:
-                sz = float(pos["pos"])
-                side = "long" if sz > 0 else "short"
-                entry = float(pos.get("avgPx") or 0)
-                mark = float(pos.get("markPx") or 0)
-                upl = float(pos.get("upl") or 0)
-                margin = float(pos.get("im") or 0) or (
-                    abs(sz) * inst["ctVal"] * entry / LEVERAGE)
-                roe = upl / margin if margin else 0.0
-                if st.get("open_trade") is None:
-                    st["open_trade"] = {
-                        "side": side, "contracts": abs(sz), "entry_px": entry,
-                        "entry_ms": int(pos.get("cTime") or now),
-                        "margin": round(margin, 2)}
-                    log(f"ADOPTED open position from exchange: {side} "
-                        f"{abs(sz)} contracts @ {entry}")
-                st["position"] = {
-                    "side": side, "contracts": abs(sz), "entry_px": entry,
-                    "mark_px": mark, "upl": round(upl, 2),
-                    "roe_pct": round(roe * 100, 2), "margin": round(margin, 2)}
+            mark = get_mark()
+            # --- manage exits, per lot ---
+            for lot in list(st["lots"]):
+                roe = lot_roe(lot, mark)
                 reason = None
                 if roe >= TP_ROE:
                     reason = "止盈"
                 elif roe <= SL_ROE:
                     reason = "止损"
                 if reason:
-                    ot = st["open_trade"] or {}
-                    log(f"EXIT {reason}: ROE {roe * 100:.1f}% upl {upl:.2f} "
-                        f"-> market close")
-                    close_position()
-                    rec = None
-                    for _ in range(6):
-                        time.sleep(3)
-                        rec = latest_history_record(ot.get("entry_ms", 0))
-                        if rec is not None and get_position() is None:
-                            break
-                    trade = {
-                        "side": ot.get("side", side),
-                        "contracts": ot.get("contracts", abs(sz)),
-                        "entry_px": ot.get("entry_px", entry),
-                        "entry_ms": ot.get("entry_ms", now),
-                        "exit_ms": int(rec["uTime"]) if rec else now,
-                        "exit_px": float(rec["closeAvgPx"]) if rec else mark,
-                        "pnl": float(rec["realizedPnl"]) if rec else round(upl, 2),
-                        "reason": reason}
-                    st["history"] = ([trade] + st.get("history", []))[:50]
-                    st["open_trade"] = None
-                    st["position"] = None
-                    log(f"CLOSED: pnl {trade['pnl']:+.2f} USDT @ {trade['exit_px']}")
-            else:
-                st["position"] = None
-                if loop % SIGNAL_EVERY_LOOPS == 0:
-                    direction, bar_ms = latest_streak()
-                    if direction and bar_ms:
-                        fresh = now - (bar_ms + 60_000) <= STREAK_FRESH_MS
-                        acted = bar_ms <= st.get("last_signal_bar_ms", 0)
-                        if fresh and not acted:
-                            side = "sell" if direction == "up" else "buy"
-                            # price for sizing: latest bar close vicinity
-                            con = sqlite3.connect(
-                                f"file:{MARKET_DB}?mode=ro", uri=True)
-                            px = con.execute(
-                                "SELECT close FROM klines WHERE exchange='okx'"
-                                " AND market_type='swap' AND interval='1m'"
-                                " ORDER BY open_time_utc DESC LIMIT 1"
-                            ).fetchone()[0]
-                            con.close()
-                            contracts = int(MARGIN_BUDGET * LEVERAGE /
-                                            (px * inst["ctVal"]))
-                            contracts = max(contracts, int(inst["minSz"]))
-                            set_leverage()
-                            place_market(side, contracts)
+                    exit_px, exit_fee = place_close_lot(lot)
+                    d = 1 if lot["side"] == "long" else -1
+                    gross = d * (exit_px - lot["entry_px"]) * lot["contracts"] * ct_val
+                    pnl = gross + lot.get("entry_fee", 0.0) + exit_fee
+                    trade = {"side": lot["side"], "contracts": lot["contracts"],
+                             "entry_px": lot["entry_px"],
+                             "entry_ms": lot["entry_ms"],
+                             "exit_ms": now, "exit_px": exit_px,
+                             "pnl": round(pnl, 2), "reason": reason}
+                    st["history"] = ([trade] + st["history"])[:50]
+                    st["lots"].remove(lot)
+                    log(f"LOT CLOSED {reason}: {lot['side']} {lot['contracts']} "
+                        f"@ {exit_px}, pnl {pnl:+.2f} USDT "
+                        f"(open lots now {len(st['lots'])})")
+            # --- reconcile with the exchange ---
+            sides = get_sides()
+            lot_sums = {"long": 0.0, "short": 0.0}
+            for lot in st["lots"]:
+                lot_sums[lot["side"]] += lot["contracts"]
+            if sides != lot_sums:
+                raise RuntimeError(
+                    f"position mismatch: exchange {sides} vs lots {lot_sums}")
+            # --- entries: evaluated even while other lots are open ---
+            if loop % SIGNAL_EVERY_LOOPS == 0 and len(st["lots"]) < MAX_LOTS:
+                direction, bar_ms = latest_streak()
+                if direction and bar_ms:
+                    fresh = now - (bar_ms + 60_000) <= STREAK_FRESH_MS
+                    acted = bar_ms <= st.get("last_signal_bar_ms", 0)
+                    if fresh and not acted:
+                        side = "short" if direction == "up" else "long"
+                        px = latest_close() or mark
+                        contracts = int(MARGIN_BUDGET * LEVERAGE / (px * ct_val))
+                        if contracts > 0:
+                            entry_px, entry_fee = place_open(side, contracts)
+                            st["lots"].append({
+                                "side": side, "contracts": float(contracts),
+                                "entry_px": entry_px, "entry_fee": entry_fee,
+                                "entry_ms": now, "signal_bar_ms": bar_ms})
                             st["last_signal_bar_ms"] = bar_ms
-                            log(f"ENTRY: streak {direction} (bar {bar_ms}) -> "
-                                f"{side} {contracts} contracts @ ~{px} "
-                                f"(margin <= {MARGIN_BUDGET} USDT, {LEVERAGE}x)")
+                            log(f"LOT OPENED: streak {direction} -> {side} "
+                                f"{contracts} @ {entry_px} (lot "
+                                f"#{len(st['lots'])}, margin <= {MARGIN_BUDGET})")
+            # --- publish dashboard view ---
+            view_lots = []
+            tot_upl = 0.0
+            for lot in st["lots"]:
+                u = lot_upl(lot, mark, ct_val)
+                tot_upl += u
+                view_lots.append({
+                    "side": lot["side"], "contracts": lot["contracts"],
+                    "entry_px": lot["entry_px"], "mark_px": mark,
+                    "upl": round(u, 2),
+                    "roe_pct": round(lot_roe(lot, mark) * 100, 2),
+                    "entry_ms": lot["entry_ms"]})
+            st["lots_view"] = view_lots
+            st["total_upl"] = round(tot_upl, 2)
+            st["position"] = None
             st["last_error"] = None
             st["updated_ms"] = now
             save_state(st)
         except Exception as e:
             st["last_error"] = f"{type(e).__name__}: {e}"
             st["updated_ms"] = int(time.time() * 1000)
-            save_state(st)
+            try:
+                save_state(st)
+            except Exception:
+                pass
             log(f"ERROR: {st['last_error']}")
         time.sleep(LOOP_S)
 
