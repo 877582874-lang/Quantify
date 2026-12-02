@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2026-12-02 — QUANT-V2-DEMO-STRATEGY-20261202-006 模拟盘测试策略上线（Muse）
+按 Cl 指令在 OKX 模拟盘（Demo 专项例外授权内）上线测试策略
+quant-strategy（demo_strategy.py）：连续三根 1m 单边（三阳
+逐高/三阴逐低，数据源自家库 OKX 永续 1m）→ 反向进场；100 倍
+逐仓、每笔保证金 ≤100 USDT（张数向下取整）；浮盈 ROE ≥ +20%
+止盈、≤ −50% 止损，每 5 秒轮询交易所持仓，平仓以 OKX 持仓
+历史 realizedPnl 记账。面板新增策略区（持仓/浮盈亏/已实现/
+最近平仓表），每分钟同步；网页密码按 Cl 指令未更改。
+上线时模拟盘可用 55,747.04 USDT，账户空仓，服务运行无错误；
+费用拖累与跳空越止损风险已在报告 006 中写明。
+
 ## 2026-11-29 — QUANT-V2-DASHBOARD-INTERACTIVE-20261129-005 走势图交互化（Muse）
 按 Cl 追加要求：静态 SVG 换为 TradingView Lightweight Charts
 v4.2.0（本地托管 /assets/，不用外部 CDN）——十字线 + 信息浮窗

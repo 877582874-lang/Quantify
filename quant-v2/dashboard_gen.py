@@ -338,6 +338,57 @@ def main():
     if not j_active:
         problems.append("管家")
 
+    # --- demo strategy (state file written by quant-strategy) ---
+    strat_html = ""
+    try:
+        strat = json.load(open(os.path.join(BASE, "logs", "strategy-state.json")))
+        s_fresh = nm - strat.get("updated_ms", 0) < 60_000
+        hist = strat.get("history", [])
+        realized = sum(t.get("pnl", 0) for t in hist)
+        wins = sum(1 for t in hist if t.get("pnl", 0) > 0)
+        pos = strat.get("position")
+        status = "运行中" if (strat.get("running") and s_fresh) else "未运行"
+        status_color = "#3fb96f" if status == "运行中" else "#ff6b6b"
+        if pos:
+            d = "做多" if pos["side"] == "long" else "做空"
+            upl = pos["upl"]
+            upl_cls = "up" if upl >= 0 else "down"
+            cur_line = (f'当前持仓：<b>{d}</b> {pos["contracts"]} 张 · 开仓 '
+                        f'{pos["entry_px"]:,.1f} · 现价 {pos["mark_px"]:,.1f} · '
+                        f'浮盈亏 <span class="{upl_cls}"><b>{upl:+.2f} USDT</b> '
+                        f'（ROE {pos["roe_pct"]:+.1f}%）</span>')
+        else:
+            cur_line = "当前空仓 · 等待三连单边信号"
+        rows_html = ""
+        for t in hist[:6]:
+            d = "做多" if t["side"] == "long" else "做空"
+            pnl = t.get("pnl", 0)
+            cls = "up" if pnl >= 0 else "down"
+            when = time.strftime("%m-%d %H:%M", time.localtime(t["exit_ms"] / 1000))
+            rows_html += (f'<tr><td>{when}</td><td>{d}</td>'
+                          f'<td class="r">{t["entry_px"]:,.1f} → {t["exit_px"]:,.1f}</td>'
+                          f'<td class="r"><span class="{cls}">{pnl:+.2f}</span></td>'
+                          f'<td class="r">{t.get("reason", "")}</td></tr>')
+        if rows_html:
+            rows_html = ('<table><tr><th>平仓时间</th><th>方向</th>'
+                         '<th class="r">开仓 → 平仓</th><th class="r">盈亏 USDT</th>'
+                         f'<th class="r">原因</th></tr>{rows_html}</table>')
+        err_line = ""
+        if strat.get("last_error"):
+            err_line = (f'<div class="legend" style="color:#ff6b6b">最近错误：'
+                        f'{strat["last_error"]}</div>')
+        r_cls = "up" if realized >= 0 else "down"
+        strat_html = f"""
+<div class="price" style="font-size:22px">模拟盘测试策略
+<small style="color:{status_color}">● {status}</small>
+<small> · 三连 1m 单边反向 · 100x · 每笔 100U · 止盈 +20% · 止损 −50%</small></div>
+<div class="legend" style="font-size:13px; color:#e8ecf1">{cur_line}</div>
+<div class="legend">已实现累计 <span class="{r_cls}">{realized:+.2f} USDT</span>
+ · 已平 {len(hist)} 笔 · 胜 {wins} 笔</div>
+{rows_html}{err_line}"""
+    except Exception:
+        strat_html = ""
+
     # --- chart data: four timeframes ---
     tf_data = {
         "1m": bars_json([(r[0] // 1000 + CST_SHIFT_S, r[1], r[2], r[3], r[4], r[5])
@@ -429,6 +480,7 @@ td.r, th.r {{ text-align:right; }}
 <tr><td>磁盘管家</td><td>{dot(j_active)}{"定时器在岗" if j_active else "异常"}</td>
 <td class="r" colspan="2" style="font-size:12px">{janitor_last}</td></tr>
 </table>
+{strat_html}
 <div class="price">{cur:,.2f} <small>USD · BTC 现货（Binance 源，双源校验入库）</small></div>
 <div class="legend">近 12 小时 <span class="{'up' if chg12 >= 0 else 'down'}">{chg12:+.2f}%</span>
  · 高 {hi12:,.2f} · 低 {lo12:,.2f}</div>

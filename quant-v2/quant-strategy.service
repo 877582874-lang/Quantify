@@ -1,0 +1,18 @@
+[Unit]
+Description=OKX Demo Contrarian Streak Strategy (SIMULATED trading only)
+After=network-online.target quant-collector.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/quant-system
+ExecStart=/usr/bin/python3 /opt/quant-system/demo_strategy.py
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=append:/opt/quant-system/logs/strategy-stdout.log
+StandardError=append:/opt/quant-system/logs/strategy-stdout.log
+
+[Install]
+WantedBy=multi-user.target
