@@ -14,7 +14,7 @@ Rules, implemented literally from Cl's order:
   (Fade the streak.) A streak is acted on at most once, and only
   while its third bar is fresh (<= 4 min old).
 - One position at a time.
-- Sizing: margin budget fixed at 100 USDT, leverage 100x, isolated
+- Sizing: margin budget fixed at 100 USDT, leverage 100x, cross
   margin. Contracts = floor(100 * 100 / (price * ctVal)), so the
   margin used never exceeds 100 USDT.
 - Exit: ROE = upl / margin >= +20% -> take profit, market close;
@@ -135,18 +135,18 @@ def get_instrument():
 
 def set_leverage():
     api_data("POST", "/api/v5/account/set-leverage",
-             {"instId": INST, "lever": str(LEVERAGE), "mgnMode": "isolated"})
+             {"instId": INST, "lever": str(LEVERAGE), "mgnMode": "cross"})
 
 
 def place_market(side, contracts):
     return api_data("POST", "/api/v5/trade/order",
-                    {"instId": INST, "tdMode": "isolated", "side": side,
+                    {"instId": INST, "tdMode": "cross", "side": side,
                      "ordType": "market", "sz": str(contracts)})
 
 
 def close_position():
     return api_data("POST", "/api/v5/trade/close-position",
-                    {"instId": INST, "mgnMode": "isolated"})
+                    {"instId": INST, "mgnMode": "cross"})
 
 
 def latest_history_record(after_ms):
