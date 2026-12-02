@@ -73,11 +73,19 @@ def count_lines_cached(state, path):
     ent = state["counts"].get(path)
     if ent and ent[0] == size:
         return ent[1]
-    opener = gzip.open if path.endswith(".gz") else open
-    n = 0
-    with opener(path, "rt") as f:
-        for _ in f:
-            n += 1
+    try:
+        # sniff the magic bytes instead of trusting the suffix: during
+        # an archive rotation a file can be mid-compression, and one
+        # bad file must never crash the whole page generation
+        with open(path, "rb") as bf:
+            is_gz = bf.read(2) == b"\x1f\x8b"
+        opener = gzip.open if is_gz else open
+        n = 0
+        with opener(path, "rt", errors="replace") as f:
+            for _ in f:
+                n += 1
+    except Exception:
+        return ent[1] if ent else 0
     state["counts"][path] = [size, n]
     return n
 
